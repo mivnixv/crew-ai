@@ -1,0 +1,17 @@
+[
+  {"id":"codex","command":"codex","args":["--ask-for-approval","never","exec","--ephemeral","--skip-git-repo-check","--sandbox","read-only","--json","-"],"model_flag":"--model","before_prompt":true,"output":"codex"},
+  {"id":"claude","command":"claude","args":["--print","--no-session-persistence","--tools","","--output-format","json"],"model_flag":"--model","output":"result"},
+  {"id":"antigravity","command":"agy","args":["--input-format","stream-json","--output-format","stream-json","--mode","default"],"model_flag":"--model","input":"antigravity","output":"antigravity"},
+  {"id":"gemini","command":"gemini","args":["--approval-mode","default","--output-format","json"],"model_flag":"--model","output":"response"},
+  {"id":"copilot","command":"copilot","args":["--silent","--no-ask-user","--deny-tool","shell","--prompt","{prompt}"],"model_flag":"--model"},
+  {"id":"cursor","command":"cursor-agent","args":["--print","--mode","ask","--output-format","json","{prompt}"],"model_flag":"--model","output":"result"},
+  {"id":"opencode","command":"opencode","args":["run","--format","json","--file","{prompt_file}","--","Follow the instructions in the attached prompt."],"model_flag":"--model","output":"opencode"},
+  {"id":"grok","command":"grok","args":["--no-auto-update","--no-subagents","--output-format","json","--prompt-file","{prompt_file}"],"model_flag":"--model","output":"grok"},
+  {"id":"droid","command":"droid","args":["exec","--tag","local-only","--output-format","text","--file","{prompt_file}"],"model_flag":"--model"},
+  {"id":"qwen","command":"qwen","args":["--safe-mode","--approval-mode","default","--output-format","json"],"model_flag":"--model","output":"result"},
+  {"id":"amp","command":"amp","args":["-x"]},
+  {"id":"goose","command":"goose","args":["run","--no-session","--no-profile","--quiet","--instructions","-"],"model_flag":"--model"},
+  {"id":"pi","command":"pi","args":["--print","--no-session","--no-tools","--no-extensions","--no-mcp","--no-approve"],"model_flag":"--model"},
+  {"id":"vibe","command":"vibe","args":["--prompt-file","{prompt_file}","--output","text"],"model_flag":"--model"},
+  {"id":"bbdev","command":"bbdev"}
+]

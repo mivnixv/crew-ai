@@ -1,0 +1,85 @@
+name: Build and release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing version tag to publish
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, target: linux-x64 }
+          - { runner: ubuntu-22.04-arm, target: linux-arm64 }
+          - { runner: macos-15-intel, target: macos-x64 }
+          - { runner: macos-15, target: macos-arm64 }
+          - { runner: windows-2025, target: windows-x64 }
+          - { runner: windows-11-arm, target: windows-arm64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+      ASSET: crew-ai-${{ matrix.target }}
+    steps:
+      - name: Download source at the requested revision
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REVISION: ${{ inputs.release_tag || github.sha }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$SOURCE_REVISION" > source.tgz
+          tar -xzf source.tgz --strip-components=1
+          rm source.tgz
+      - name: Use stable Rust
+        run: rustup default stable
+      - run: cargo test --locked
+      - name: Build the release binary
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --release --locked
+      - name: Package Unix binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: tar -czf "$ASSET.tar.gz" -C target/release crew-ai
+      - name: Package Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path target/release/crew-ai.exe -DestinationPath "$env:ASSET.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            crew-ai-*.tar.gz
+            crew-ai-*.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.release_tag, 'v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish binaries and checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          sha256sum crew-ai-* > SHA256SUMS
+          gh release create "$RELEASE_TAG" --verify-tag --generate-notes --title "crew-ai $RELEASE_TAG" crew-ai-* SHA256SUMS
