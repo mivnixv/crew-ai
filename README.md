@@ -112,6 +112,48 @@ The swarm runs all assignments concurrently by default. Set optional positive in
 
 crew-ai stores its transcripts and temporary provider workspaces under `~/.agents/crew-ai/sessions/`. It uses non-persistent modes where exposed. An installed provider can still keep its own history or settings according to its configuration, including after crew-ai is uninstalled.
 
+## Continue a crew task
+
+```sh
+crew-ai run "Draft an implementation plan"
+crew-ai agents <session-id>
+crew-ai agent add <session-id> reviewer
+crew-ai continue <session-id> "Have the reviewer check the plan, then revise it"
+```
+
+Each `run` creates a crew session and prints its ID to stderr. When a request finishes, the CLI exits and the saved crew waits for another request. Use `continue` with the same ID for as many requests as needed. The Orchestrator can reuse an existing agent by ID or spawn another from the configured role presets. Use `agent add` between requests to add a worker explicitly. Each agent keeps its own recorded assignments and results, and crew-ai passes that history to the provider when reusing the agent.
+
+An agent captures its role, provider, and model override when it joins. Changes to role presets apply to newly added agents. The Orchestrator also receives the earlier requests and answers for the crew. The session processes one request at a time.
+
+### Queue or steer work
+
+```sh
+crew-ai send <session-id> "Compare the plan with our requirements"
+crew-ai send <session-id> --steer "Reassign the remaining work to a reviewer"
+crew-ai agent add <session-id> reviewer --steer
+
+crew-ai send <session-id> --to <agent-id> "Explain your recommendation"
+crew-ai send <session-id> --steer --to <agent-id> "Check the assumption first"
+```
+
+- **Queue** is the default. Requests wait behind the active request and run in order. `continue` is an alias for `send`.
+- **Steer** interrupts the active request and runs before queued work. When addressed to the Orchestrator, it passes the interrupted plan's unfinished assignments and completed results to the next planning pass. `agent add --steer` applies the roster change and replans interrupted Orchestrator work with the new agent included.
+- **Direct work** uses `--to <agent-id>` and runs only on that agent, with its history. Direct steering interrupts the active crew request and runs the direct command first. Send a steer request to the Orchestrator when you want it to replan the interrupted crew work.
+
+If another process already owns the crew, a submission returns its request ID immediately. The current owner drains the queue. If the crew is idle, the submitting command processes the queue itself.
+
+### Manage pending requests
+
+```sh
+crew-ai queue <session-id> --json
+crew-ai queue move <session-id> <request-id> front
+crew-ai queue move <session-id> <request-id> back
+crew-ai queue cancel <session-id> <request-id>
+crew-ai queue run <session-id>
+```
+
+`queue move` changes the order within a mode. Steer stays ahead of queue. Move and cancel apply to pending requests. `queue run` resumes pending work if the previous CLI process exited unexpectedly.
+
 ## Build on the CLI
 
 Run `crew-ai` as a subprocess and read its standard output.
@@ -121,29 +163,41 @@ crew-ai roles --json
 crew-ai providers --json
 crew-ai sessions --json
 crew-ai run --jsonl "Compare these options"
+crew-ai continue <session-id> --jsonl "Refine the second option"
+crew-ai send <session-id> --steer --to <agent-id> --jsonl "Check the assumption"
+crew-ai queue <session-id> --json
+crew-ai agents <session-id> --json
 crew-ai show <session-id>
 ```
 
 - `roles --json` returns an object with `schema_version` and a `roles` array. Each role has `id`, `name`, `kind` (`orchestrator` or `worker`), `prompt`, `provider` (null when none is selected or detected), and `model` (null when the provider CLI chooses).
 - `providers --json` returns an object with `schema_version`, the `selected` provider ID or null, and a `providers` array of objects with `id`, `command`, and `installed`. Detection checks executable availability.
 - `sessions --json` returns an object with `schema_version` and a `sessions` array of session IDs, newest first. Use `show` to get a session's recorded state and outputs.
-- `run --jsonl` flushes one JSON object per line as events occur. Use `run --jsonl -` to send the goal through stdin. Each event is saved before it is streamed, and `show` replays the saved lines.
+- `agents <session-id> --json` returns the crew status (`waiting`, `running`, or `interrupted`), latest turn ID, and agents with their stable IDs and recorded histories.
+- `queue <session-id> --json` returns `claimed` (the active queued request ID or null) and `requests` in dispatch order. Each request includes its ID, mode, and work (`send` or `add`).
+- `run --jsonl` and `send <session-id> --jsonl` flush JSON Lines. Use `-` as the goal to read from stdin. When another CLI owns the session, `send` returns a `request_queued` acknowledgement with the request ID. The owning process writes the execution events to the session transcript and, if it was launched with `--jsonl`, to its stdout.
 
-Each event has `schema_version` (currently `1`), `session_id`, `process_id` (the CLI process ID), `seq` (starting at 1 per session), `time_ms` (Unix time in milliseconds), `event`, and `data`.
+Each transcript event has `schema_version` (currently `1`), `session_id`, `process_id` (the CLI process ID), `seq` (starting at 1 per session), `turn_id` (starting at 1 per request, null for queue and roster changes between requests), `request_id` (null for the initial run), `target`, `time_ms` (Unix time in milliseconds), `event`, and `data`.
 
 | Event | Data |
 | --- | --- |
 | `started` | The goal as a string. |
+| `request_started` | The queued message selected for execution. |
+| `request_requeued` | A previously claimed message recovered before it had started a turn. |
+| `request_finished` | The result of a roster change or an error before a turn started. |
 | `roles` | A snapshot of the roles used for this run, in the same format as the `roles` array. |
+| `agent_added` | The new agent's ID, role, name, prompt, provider, and model override. |
+| `reassigning` | The previous goal, unfinished assignments, and completed results passed to the new plan. |
 | `phase` | An object with `role` and `phase` (`planning` or `synthesizing`). |
 | `planner_output` | The raw planning response as a string. |
-| `plan` | An array of assignments with `assignment_id`, `role` (role ID), and `task`. |
-| `worker_started` | The `assignment_id` and an `assignment` object with `role` and `task`. |
+| `plan` | An array of assignments with `assignment_id`, `agent_id`, `role` (role ID), and `task`. |
+| `worker_started` | The `assignment_id`, `agent_id`, and an `assignment` object with `role` and `task`. |
 | `worker` | The same assignment fields and either `output` or `error`. Results can arrive out of order. |
-| `completed` | The final answer as a string. |
-| `failed` | The run error as a string. The CLI exits nonzero. |
+| `completed` | The answer to this request as a string. The crew can accept another request. |
+| `interrupted` | The goal, unfinished assignments, and completed results at the point a steer request interrupted the turn. |
+| `failed` | The request error as a string. The current CLI exits nonzero if its own request fails. |
 
-Use `assignment_id` to correlate events within a session. Treat transcripts without a terminal event as incomplete when the subprocess has exited. Errors before a session starts go to stderr with a nonzero exit code. An active or interrupted transcript can end with a partial line, so replay complete lines only. Older transcripts remain readable through `show` and may lack the schema version and newer fields. Clients should ignore unknown fields and event types within schema version 1.
+Use `assignment_id` to correlate task events within a session and `agent_id` to group an agent's tasks across requests. A request with no terminal event is incomplete when the subprocess has exited. The next `continue` records that interruption before starting a new request. Errors before a session starts go to stderr with a nonzero exit code. An active or interrupted transcript can end with a partial line, so replay complete lines only. Older transcripts remain readable through `show` and may lack newer fields. Clients should ignore unknown fields and event types within schema version 1.
 
 ## Uninstall
 

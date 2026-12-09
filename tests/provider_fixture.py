@@ -9,6 +9,63 @@ system, raw = sys.stdin.read().split("\n\n## Task input\n", 1)
 if mode == "fail":
     sys.exit(42)
 
+if mode == "control":
+    prompt = json.loads(raw)
+    if "roles" in prompt:
+        if prompt["reassignment"] is None:
+            tasks = [
+                {"role": "builder", "task": "Blocked draft"},
+                {"role": "researcher", "task": "Finished evidence"},
+            ]
+        else:
+            handoff = prompt["reassignment"]
+            assert handoff["goal"] == "Start the crew"
+            assert [task["task"] for task in handoff["unfinished"]] == ["Blocked draft"]
+            assert handoff["completed"][0]["output"] == "Finished evidence done"
+            assert any(agent["id"] == handoff["added_agent_id"] and agent["role"] == "reviewer"
+                       for agent in prompt["agents"])
+            tasks = [{"role": "builder", "task": "Reassigned draft"}]
+        print(json.dumps({"tasks": tasks}))
+    elif "results" in prompt:
+        print("crew answer")
+    else:
+        if prompt["assignment"] in ["Blocked draft", "Direct long"]:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                time.sleep(0.02)
+            sys.exit(43)
+        print(prompt["assignment"] + " done")
+    sys.exit(0)
+
+if mode == "crew":
+    prompt = json.loads(raw)
+    first = prompt["goal"] == "First request"
+    if "roles" in prompt:
+        if first:
+            assert prompt["agents"] == []
+            tasks = [{"role": "builder", "task": "Build first draft"}]
+        else:
+            assert prompt["history"][0]["answer"] == "first answer"
+            agent_ids = {agent["role"]: agent["id"] for agent in prompt["agents"]}
+            tasks = [
+                {"agent_id": agent_ids["builder"], "task": "Extend draft"},
+                {"agent_id": agent_ids["reviewer"], "task": "Review draft"},
+                {"role": "researcher", "task": "Find evidence"},
+            ]
+        print(json.dumps({"tasks": tasks}))
+    elif "results" in prompt:
+        if not first:
+            assert prompt["history"][0]["goal"] == "First request"
+            assert len(prompt["results"]) == 3
+        print("first answer" if first else "second answer")
+    else:
+        if prompt["assignment"] == "Extend draft":
+            assert prompt["history"][0]["output"] == "first draft"
+        else:
+            assert prompt["history"] == []
+        print("first draft" if first else prompt["assignment"] + " done")
+    sys.exit(0)
+
 assert "Use the field notes as evidence." in system
 
 def wait_for(name):

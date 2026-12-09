@@ -7,7 +7,8 @@ use std::{
     io::Write,
     num::NonZeroU64,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -167,15 +168,45 @@ fn candidate(path: &Path) -> Option<PathBuf> {
     }
 }
 
+#[derive(Debug)]
+pub struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("interrupted by a steer request")
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+pub struct Control<'a> {
+    pub timeout: Option<NonZeroU64>,
+    pub stop: &'a AtomicBool,
+}
+
+impl Control<'_> {
+    pub fn interrupted(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self.interrupted() {
+            return Err(Interrupted.into());
+        }
+        Ok(())
+    }
+}
+
 pub fn complete(
     catalog: &Catalog,
     id: &str,
     model: Option<&str>,
     scratch: &Path,
-    timeout: Option<NonZeroU64>,
+    control: &Control<'_>,
     system: &str,
     prompt: &str,
 ) -> Result<String> {
+    control.check()?;
     let (adapter, executable) = catalog.require(id)?;
     let temp = tempfile::Builder::new()
         .prefix(".provider-")
@@ -229,6 +260,12 @@ pub fn complete(
             }
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    control.check()?;
     let stdout = temp.path().join("stdout");
     let mut child = command
         .current_dir(temp.path())
@@ -246,21 +283,22 @@ pub fn complete(
         .spawn()
         .map_err(|error| format!("could not launch {id}: {error}"))?;
 
-    let status = if let Some(seconds) = timeout {
-        let started = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if started.elapsed() >= Duration::from_secs(seconds.get()) {
-                let _ = child.kill();
-                child.wait()?;
-                return Err(format!("{id} timed out after {seconds} seconds").into());
-            }
-            thread::sleep(Duration::from_millis(25));
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
         }
-    } else {
-        child.wait()?
+        if control.interrupted() {
+            stop(&mut child)?;
+            return Err(Interrupted.into());
+        }
+        if let Some(seconds) = control.timeout
+            && started.elapsed() >= Duration::from_secs(seconds.get())
+        {
+            stop(&mut child)?;
+            return Err(format!("{id} timed out after {seconds} seconds").into());
+        }
+        thread::sleep(Duration::from_millis(25));
     };
 
     if !status.success() {
@@ -273,6 +311,26 @@ pub fn complete(
         .output
         .answer(&fs::read_to_string(stdout)?)
         .map_err(|error| format!("{id}: {error}").into())
+}
+
+fn stop(child: &mut Child) -> Result<()> {
+    #[cfg(unix)]
+    {
+        // The provider was spawned in its own process group.
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    if let Some(root) = env::var_os("SystemRoot") {
+        let _ = Command::new(PathBuf::from(root).join("System32").join("taskkill.exe"))
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    child.wait()?;
+    Ok(())
 }
 
 impl Output {

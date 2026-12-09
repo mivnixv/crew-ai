@@ -1,14 +1,17 @@
 mod config;
+mod mailbox;
 mod provider;
+mod runner;
+mod session;
 mod swarm;
 
+use mailbox::{Mailbox, Message, Mode, Work};
 use serde_json::{Value, json};
 use std::{
     env,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Write},
-    path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    path::PathBuf,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -20,6 +23,20 @@ const HELP: &str = "Usage: crew-ai <command>
   init                 Install default configuration and prompt files
   run [--jsonl] \"goal\"  Run the swarm; use --jsonl to stream session events
   run [--jsonl] -       Read the goal from stdin
+  send <session-id> [--queue|--steer] [--to <agent-id>] [--jsonl] <goal|->
+                        Send work to the Orchestrator or a specific agent
+  continue <session-id> [--jsonl] <goal|->
+                        Alias for send
+  queue <session-id> [--json]
+                        List pending requests
+  queue run <session-id> [--jsonl]
+                        Process saved requests when the crew is idle
+  queue cancel <session-id> <request-id>
+  queue move <session-id> <request-id> <front|back>
+  agents <session-id> [--json]
+                        List persistent agents; JSON includes their histories
+  agent add <session-id> <role-id> [--queue|--steer]
+                        Add an agent from a configured role preset
   providers [--json]   Discover and list provider CLIs
   providers use <id>   Select a provider CLI, or use auto to autodetect
   providers add <id> -- <command> [args...]
@@ -128,18 +145,105 @@ fn cli(args: &[String]) -> Result<()> {
             println!("{id}");
         }
         ["run", rest @ ..] => {
-            let jsonl = rest.first() == Some(&"--jsonl");
-            let goal = if jsonl { &rest[1..] } else { rest };
-            let goal = match goal {
-                ["-"] => {
-                    let mut input = String::new();
-                    io::stdin().read_to_string(&mut input)?;
-                    input
-                }
-                ["--", text @ ..] => text.join(" "),
-                text => text.join(" "),
+            let (rest, jsonl) = match rest.strip_prefix(&["--jsonl"]) {
+                Some(rest) => (rest, true),
+                None => (rest, false),
             };
-            run(&data_root()?, &goal, jsonl)?;
+            runner::start(&data_root()?, read_goal(rest)?, jsonl)?;
+        }
+        ["send" | "continue", id, rest @ ..] if valid_session(id) => {
+            let (message, jsonl) = read_message(rest)?;
+            runner::submit(&data_root()?, id, message, jsonl)?;
+        }
+        ["queue", "run", id] | ["queue", "run", id, "--jsonl"] if valid_session(id) => {
+            runner::resume(&data_root()?, id, args.last() == Some(&"--jsonl"))?;
+        }
+        ["queue", id] | ["queue", id, "--json"] if valid_session(id) => {
+            let directory = data_root()?.join("sessions").join(id);
+            session::State::read(&directory)?;
+            let inbox = Mailbox::new(&directory);
+            let _guard = inbox.lock()?;
+            let state = session::State::read(&directory)?;
+            let pending = inbox.list(&state)?;
+            if args.len() == 3 {
+                print_json(
+                    json!({"schema_version": SCHEMA_VERSION, "session_id": id, "claimed": state.claimed, "requests": pending}),
+                )?;
+            } else {
+                for item in pending {
+                    let mode = if item.message.mode == Mode::Steer {
+                        "steer"
+                    } else {
+                        "queue"
+                    };
+                    match item.message.work {
+                        Work::Send { target, goal } => {
+                            println!("{}\t{mode}\t{target}\t{goal}", item.id)
+                        }
+                        Work::Add { role } => println!("{}\t{mode}\tadd\t{role}", item.id),
+                    }
+                }
+            }
+        }
+        ["queue", action @ "cancel", id, request]
+        | ["queue", action @ "move", id, request, "front" | "back"]
+            if valid_session(id) =>
+        {
+            let directory = data_root()?.join("sessions").join(id);
+            session::State::read(&directory)?;
+            let inbox = Mailbox::new(&directory);
+            let _guard = inbox.lock()?;
+            let pending = inbox.list(&session::State::read(&directory)?)?;
+            if *action == "cancel" {
+                if !pending.iter().any(|item| item.id == *request) {
+                    return Err("request is not pending".into());
+                }
+                inbox.remove(request)?;
+            } else {
+                inbox.reorder(pending, request, args[4] == "front")?;
+            }
+        }
+        ["agents", id] | ["agents", id, "--json"] if valid_session(id) => {
+            let snapshot = session::inspect(&data_root()?.join("sessions").join(id))?;
+            if args.len() == 3 {
+                print_json(snapshot)?;
+            } else {
+                println!(
+                    "Session {id} ({})",
+                    snapshot["status"].as_str().unwrap_or_default()
+                );
+                if let Some(agents) = snapshot["agents"].as_array() {
+                    for agent in agents {
+                        println!(
+                            "{}\t{}\t{}",
+                            agent["id"].as_str().unwrap_or_default(),
+                            agent["role"].as_str().unwrap_or_default(),
+                            agent["name"].as_str().unwrap_or_default()
+                        );
+                    }
+                }
+            }
+        }
+        ["agent", "add", id, role] | ["agent", "add", id, role, "--queue" | "--steer"]
+            if valid_session(id) =>
+        {
+            let mode = if args.last() == Some(&"--steer") {
+                Mode::Steer
+            } else {
+                Mode::Queue
+            };
+            runner::submit(
+                &data_root()?,
+                id,
+                Message {
+                    mode,
+                    rank: 0,
+                    work: Work::Add {
+                        role: (*role).into(),
+                    },
+                },
+                false,
+            )?;
         }
         ["sessions"] | ["sessions", "--json"] => {
             let path = data_root()?.join("sessions");
@@ -197,76 +301,59 @@ fn valid_session(id: &str) -> bool {
     })
 }
 
-fn run(root: &Path, goal: &str, jsonl: bool) -> Result<()> {
+fn read_message(mut args: &[&str]) -> Result<(Message, bool)> {
+    let mut mode = None;
+    let mut target = None;
+    let mut jsonl = false;
+    loop {
+        args = match args {
+            [flag @ ("--queue" | "--steer"), rest @ ..] if mode.is_none() => {
+                mode = Some(if *flag == "--steer" {
+                    Mode::Steer
+                } else {
+                    Mode::Queue
+                });
+                rest
+            }
+            ["--to", id, rest @ ..] if target.is_none() => {
+                target = Some(*id);
+                rest
+            }
+            ["--jsonl", rest @ ..] if !jsonl => {
+                jsonl = true;
+                rest
+            }
+            [flag, ..] if flag.starts_with("--") && *flag != "--" => {
+                return Err(format!("unknown or duplicate option {flag:?}").into());
+            }
+            _ => break,
+        };
+    }
+    Ok((
+        Message {
+            mode: mode.unwrap_or_default(),
+            rank: 0,
+            work: Work::Send {
+                target: target.unwrap_or(config::ORCHESTRATOR).into(),
+                goal: read_goal(args)?,
+            },
+        },
+        jsonl,
+    ))
+}
+
+fn read_goal(args: &[&str]) -> Result<String> {
+    let goal = match args {
+        ["-"] => {
+            let mut input = String::new();
+            io::stdin().read_to_string(&mut input)?;
+            input
+        }
+        ["--", text @ ..] => text.join(" "),
+        text => text.join(" "),
+    };
     if goal.trim().is_empty() {
         return Err("the goal cannot be empty".into());
     }
-    config::init(root)?;
-    let settings = config::settings(root)?;
-    let roles = config::load_roles(root)?;
-    let context = config::PromptContext::load(root)?;
-    let catalog = provider::Catalog::discover(&settings.cli_providers)?;
-    let role_snapshot: Vec<_> = roles
-        .iter()
-        .map(|role| role.describe(&settings, &catalog))
-        .collect();
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let pending = tempfile::Builder::new()
-        .prefix(&format!("{nanos:020}-"))
-        .tempdir_in(root.join("sessions"))?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(pending.path().join("events.jsonl"))?;
-    let session = pending.keep();
-    let id = session.file_name().unwrap_or_default().to_string_lossy();
-    eprintln!("Session {id}");
-
-    let mut seq = 0;
-    let mut stdout = io::stdout().lock();
-    let mut record = |event: &str, data: Value| -> Result<()> {
-        seq += 1;
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-        let mut entry = serde_json::to_vec(&json!({
-            "schema_version": SCHEMA_VERSION,
-            "session_id": id,
-            "process_id": std::process::id(),
-            "seq": seq,
-            "time_ms": timestamp,
-            "event": event,
-            "data": data,
-        }))?;
-        entry.push(b'\n');
-        file.write_all(&entry)?;
-        if jsonl {
-            stdout.write_all(&entry)?;
-            stdout.flush()?;
-        }
-        Ok(())
-    };
-    record("started", json!(goal))?;
-    record("roles", json!(role_snapshot))?;
-    match swarm::run(
-        &settings,
-        &roles,
-        &context,
-        &catalog,
-        &session,
-        goal,
-        &mut record,
-    ) {
-        Ok(answer) => {
-            record("completed", json!(answer))?;
-            if !jsonl {
-                writeln!(stdout, "{answer}")?;
-            }
-            Ok(())
-        }
-        Err(error) => {
-            if let Err(log_error) = record("failed", json!(error.to_string())) {
-                return Err(format!("{error}; could not record failure: {log_error}").into());
-            }
-            Err(error)
-        }
-    }
+    Ok(goal)
 }
